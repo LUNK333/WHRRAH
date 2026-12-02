@@ -53,6 +53,18 @@ py source/WHRRAH.py path/to/log.csv --layout path/to/layout.json
 
 `source/default_layout.json` is loaded automatically on startup if it exists.
 
+## Compressing footage (keeps gyro)
+
+Raw action-cam files are huge. **Tools → Compress Videos (keep gyro)…** — or
+`Compress Videos.bat` in the repo root / `py source/video_compress.py [folder]`
+as a standalone app — batch re-encodes a folder of DJI/GoPro videos to HEVC
+(GPU-accelerated when available) into a `compressed` subfolder, typically
+~10–15x smaller. The gyro/IMU telemetry track and recording start time are
+carried over, so compressed files still work with the Data Wizard (and
+Gyroflow). Outputs are `.mov`: ffmpeg's MP4 muxer refuses DJI's telemetry
+track, and its MOV muxer mangles the track headers, which the tool repairs
+afterwards. Videos with no gyro data are flagged before compressing.
+
 ## Importing data
 
 Use **File → Open Data Log (.csv/.xrk)…** (`Ctrl+O`), or the **Open CSV…** /

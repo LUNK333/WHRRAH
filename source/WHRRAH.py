@@ -4057,6 +4057,19 @@ class MainWindow(QMainWindow):
         act_sample.triggered.connect(self.export_sample_clip)
         export_menu.addAction(act_sample)
 
+        tools_menu = mb.addMenu("Tools")
+        act_compress = QAction("Compress Videos (keep gyro)…", self)
+        act_compress.triggered.connect(self.open_video_compressor)
+        tools_menu.addAction(act_compress)
+
+    def open_video_compressor(self):
+        from video_compress import CompressorWindow
+        if getattr(self, "_compressor", None) is None or not self._compressor.isVisible():
+            self._compressor = CompressorWindow()
+        self._compressor.show()
+        self._compressor.raise_()
+        self._compressor.activateWindow()
+
     def _build_ui(self):
         central = QWidget()
         self.setCentralWidget(central)
