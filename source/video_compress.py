@@ -652,7 +652,7 @@ class CompressorWindow(QWidget):
         if no_gyro:
             msg += f"  ⚠ {len(no_gyro)} without gyro data (highlighted)."
         self.lbl_status.setText(msg)
-        self.btn_start.setEnabled(any(self._pending_rows()))
+        self.btn_start.setEnabled(bool(self._pending_rows()))
 
     def _pending_rows(self) -> list[int]:
         retry = ("Ready", "Queued", "Canceled", "Skipped (no gyro)")
@@ -783,7 +783,7 @@ class CompressorWindow(QWidget):
                 self._set(i, COL_STATUS, "Ready")
         self.btn_scan.setEnabled(True)
         self.btn_cancel.setEnabled(False)
-        self.btn_start.setEnabled(any(self._pending_rows()))
+        self.btn_start.setEnabled(bool(self._pending_rows()))
         self.lbl_status.setText(f"Finished. Output: {self._out_dir()}")
 
     def _cancel(self):
