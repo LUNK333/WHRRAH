@@ -2955,16 +2955,12 @@ class PropertiesPanel(QWidget):
 # ---------------------------------------------------------------------------
 
 def find_ffmpeg() -> str | None:
-    exe = shutil.which("ffmpeg")
-    if exe:
-        return exe
-    for candidate in (
-        r"C:\Program Files (x86)\MOZA Pit House\bin\ffmpeg.exe",
-        r"C:\ffmpeg\bin\ffmpeg.exe",
-    ):
-        if os.path.isfile(candidate):
-            return candidate
-    return None
+    # C:\ffmpeg first: MOZA Pit House bundles ffmpeg 6.0, whose hevc_nvenc writes decode
+    # timestamps ~1000x too early for 23.976/29.97 fps footage (B-frame delay multiplied by
+    # the time base numerator), shifting video minutes against audio.
+    candidates = [r"C:\ffmpeg\bin\ffmpeg.exe", shutil.which("ffmpeg"),
+                  r"C:\Program Files (x86)\MOZA Pit House\bin\ffmpeg.exe"]
+    return next((c for c in candidates if c and os.path.isfile(c)), None)
 
 
 _video_encoder_cache: dict[str, str] = {}

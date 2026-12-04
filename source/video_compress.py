@@ -9,6 +9,7 @@ or from WHRRAH:  Tools -> Compress Videos…
 
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -16,7 +17,7 @@ import sys
 from pathlib import Path
 
 import telemetry_parser
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSettings
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSettings, QTimer
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel, QLineEdit,
@@ -36,21 +37,33 @@ CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 # ---------------------------------------------------------------------------
 
 def find_ffmpeg() -> str | None:
-    exe = shutil.which("ffmpeg")
-    if exe:
-        return exe
-    for candidate in (
-        r"C:\Program Files (x86)\MOZA Pit House\bin\ffmpeg.exe",
-        r"C:\ffmpeg\bin\ffmpeg.exe",
-    ):
-        if os.path.isfile(candidate):
-            return candidate
-    return None
+    # C:\ffmpeg first: MOZA Pit House bundles ffmpeg 6.0, whose hevc_nvenc writes decode
+    # timestamps ~1000x too early for 23.976/29.97 fps footage (B-frame delay multiplied by
+    # the time base numerator), shifting video minutes against audio.
+    candidates = [r"C:\ffmpeg\bin\ffmpeg.exe", shutil.which("ffmpeg"),
+                  r"C:\Program Files (x86)\MOZA Pit House\bin\ffmpeg.exe"]
+    return next((c for c in candidates if c and os.path.isfile(c)), None)
 
 
 def find_ffprobe(ffmpeg_path: str) -> str | None:
     sibling = Path(ffmpeg_path).with_name("ffprobe" + Path(ffmpeg_path).suffix)
     return str(sibling) if sibling.is_file() else shutil.which("ffprobe")
+
+
+# ffmpeg 6.0 and older: hevc_nvenc multiplies the B-frame decode delay by the time base
+# numerator, so 23.976/29.97 fps footage comes out with video minutes out of sync with audio.
+# Confirmed fixed in 6.1.
+MIN_FFMPEG_VERSION = (6, 1)
+
+
+def ffmpeg_version(ffmpeg_path: str) -> tuple[int, int] | None:
+    """(major, minor) of a release build; None for git/nightly builds or if it can't be read."""
+    try:
+        out = _run([ffmpeg_path, "-hide_banner", "-version"]).stdout
+    except OSError:
+        return None
+    m = re.match(r"ffmpeg version n?(\d+)\.(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else None
 
 
 def _run(cmd, **kw):
@@ -102,6 +115,20 @@ def probe(ffprobe_path: str, path: str) -> dict | None:
         return json.loads(r.stdout)
     except json.JSONDecodeError:
         return None
+
+
+def first_video_dts(ffprobe_path: str, path: str) -> float | None:
+    """Decode timestamp of the first video packet. A healthy B-frame encode starts within a few
+    frames of 0; ffmpeg 6.0's nvenc bug puts it minutes negative on fractional frame rates."""
+    r = _run([ffprobe_path, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=dts_time",
+              "-read_intervals", "%+#1", "-of", "csv=p=0", path])
+    try:
+        return float(r.stdout.strip().splitlines()[0])
+    except (ValueError, IndexError):
+        return None
+
+
+MAX_DTS_OFFSET_S = 1.0
 
 
 def gyro_sample_count(path: str) -> int:
@@ -370,6 +397,12 @@ class CompressThread(QThread):
         shutil.copystat(src, dst)
 
         out_size = _fmt_size(os.path.getsize(dst))
+        ffprobe = find_ffprobe(self.ffmpeg_path)
+        dts = first_video_dts(ffprobe, dst) if ffprobe else None
+        if dts is not None and dts < -MAX_DTS_OFFSET_S:
+            self.row_done.emit(row, f"BAD timestamps (video starts {dts:.0f} s) — audio will be out of sync; "
+                                    f"update ffmpeg", out_size, True)
+            return
         if info["gyro"]:
             after = gyro_sample_count(dst)
             if after < info["gyro"] * 0.95:
@@ -413,6 +446,15 @@ class CompressorWindow(QWidget):
         self._jobs_done = 0
 
         layout = QVBoxLayout(self)
+        self.lbl_ffmpeg_warn = QLabel()
+        self.lbl_ffmpeg_warn.setWordWrap(True)
+        self.lbl_ffmpeg_warn.setVisible(False)
+        layout.addWidget(self.lbl_ffmpeg_warn)
+        self._warn_flash_on = False
+        self._warn_flash = QTimer(self)
+        self._warn_flash.setInterval(600)
+        self._warn_flash.timeout.connect(self._flash_ffmpeg_warning)
+        self.ffmpeg_too_old = False
         form = QFormLayout()
         self.txt_src = QLineEdit(folder or self.settings.value("src", ""))
         btn_src = QPushButton("Browse…")
@@ -500,6 +542,17 @@ class CompressorWindow(QWidget):
         self.lbl_status = QLabel("")
         layout.addWidget(self.lbl_status)
 
+        if self.ffmpeg_path:
+            ver = ffmpeg_version(self.ffmpeg_path)
+            if ver is not None and ver < MIN_FFMPEG_VERSION:
+                self.ffmpeg_too_old = True
+                self.lbl_ffmpeg_warn.setText(
+                    f"⚠ ffmpeg {ver[0]}.{ver[1]} is too old ({self.ffmpeg_path}). Versions before "
+                    f"{MIN_FFMPEG_VERSION[0]}.{MIN_FFMPEG_VERSION[1]} put 23.976/29.97 fps videos out of sync "
+                    "with their audio when compressing. Install a newer ffmpeg to C:\\ffmpeg.")
+                self.lbl_ffmpeg_warn.setVisible(True)
+                self._flash_ffmpeg_warning()
+                self._warn_flash.start()
         if not self.ffmpeg_path or not self.ffprobe_path:
             self.lbl_status.setText("ffmpeg/ffprobe not found — install ffmpeg and put it on PATH.")
             self.btn_scan.setEnabled(False)
@@ -540,6 +593,8 @@ class CompressorWindow(QWidget):
             str(p) for p in Path(src).glob(pattern)
             if p.is_file() and p.suffix.lower() in VIDEO_EXTS
             and not os.path.abspath(str(p)).startswith(out_dir + os.sep)
+            # Earlier runs' output folders, which a subfolder scan would otherwise recompress.
+            and "compressed" not in (part.lower() for part in p.relative_to(src).parts[:-1])
         )
         self.infos.clear()
         self.table.blockSignals(True)
@@ -645,9 +700,20 @@ class CompressorWindow(QWidget):
 
     # --- compress ---
 
+    def _flash_ffmpeg_warning(self):
+        self._warn_flash_on = not self._warn_flash_on
+        bg = "#c0392b" if self._warn_flash_on else "#7b241c"
+        self.lbl_ffmpeg_warn.setStyleSheet(
+            f"background: {bg}; color: white; font-weight: bold; padding: 8px; border-radius: 4px;")
+
     def _start_compress(self):
         rows = self._pending_rows()
         if not rows:
+            return
+        if self.ffmpeg_too_old and QMessageBox.warning(
+                self, "ffmpeg Too Old", self.lbl_ffmpeg_warn.text() + "\n\nCompress anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
         no_gyro = [i for i in rows if not self.infos[i]["gyro"]]
         if no_gyro:
