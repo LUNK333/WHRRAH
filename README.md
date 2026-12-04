@@ -67,7 +67,7 @@ afterwards. Videos with no gyro data are flagged before compressing.
 
 Needs **ffmpeg 6.1 or newer** (the tool warns otherwise): 6.0's NVENC encoder
 writes broken timestamps for 23.976/29.97 fps footage, leaving video minutes
-out of sync with audio. Put a current build in `C:fmpeg` — WHRRAH prefers it
+out of sync with audio. Put a current build in `C:\ffmpeg` — WHRRAH prefers it
 over an ffmpeg on PATH or the one bundled with MOZA Pit House.
 
 ## Importing data
