@@ -7,6 +7,7 @@ Run standalone:  py source/video_compress.py [folder]
 or from WHRRAH:  Tools -> Compress Videos…
 """
 
+import faulthandler
 import json
 import os
 import re
@@ -14,10 +15,12 @@ import shutil
 import struct
 import subprocess
 import sys
+import threading
+import traceback
 from pathlib import Path
 
 import telemetry_parser
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSettings, QTimer
+from PyQt6.QtCore import Qt, QThread, QObject, pyqtSignal, QSettings, QTimer
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel, QLineEdit,
@@ -135,6 +138,8 @@ def gyro_sample_count(path: str) -> int:
     """Number of telemetry blocks carrying gyro/orientation data (0 = none)."""
     try:
         blocks = telemetry_parser.Parser(path).telemetry(human_readable=True)
+    # Only real parse failures mean "no gyro". A panic inside telemetry-parser (Rust) surfaces
+    # as pyo3's PanicException, a BaseException; let it reach the caller to be reported per file.
     except Exception:
         return 0
     return sum(1 for b in blocks if any(b.get(k) for k in GYRO_KEYS))
@@ -268,20 +273,30 @@ class ScanThread(QThread):
         for i, p in enumerate(self.paths):
             if self._cancel:
                 break
-            info = probe(self.ffprobe_path, p) or {}
-            streams = info.get("streams", [])
-            duration = float(info.get("format", {}).get("duration", 0) or 0)
-            telemetry = [s for s in streams
-                         if s.get("codec_type") == "data" and s.get("codec_tag_string") in TELEMETRY_TAGS]
-            video = next((s for s in streams if s.get("codec_type") == "video"), None)
-            has_audio = any(s.get("codec_type") == "audio" for s in streams)
-            gyro = gyro_sample_count(p) if telemetry else 0
-            self.row_scanned.emit(i, {
-                "duration": duration, "telemetry": telemetry, "gyro": gyro,
-                "height": (video or {}).get("height", 0), "has_audio": has_audio,
-                "ok": video is not None,
-            })
+            try:
+                info = self._scan_one(p)
+            except BaseException as e:
+                log_error(f"scan failed: {p}")
+                info = {"duration": 0.0, "telemetry": [], "gyro": 0, "height": 0, "has_audio": False,
+                        "ok": False, "error": str(e) or type(e).__name__}
+            self.row_scanned.emit(i, info)
         self.done.emit()
+
+    def _scan_one(self, p: str) -> dict:
+        info = probe(self.ffprobe_path, p) or {}
+        streams = info.get("streams", [])
+        try:
+            duration = float(info.get("format", {}).get("duration", 0) or 0)
+        except ValueError:
+            duration = 0.0
+        telemetry = [s for s in streams
+                     if s.get("codec_type") == "data" and s.get("codec_tag_string") in TELEMETRY_TAGS]
+        video = next((s for s in streams if s.get("codec_type") == "video"), None)
+        has_audio = any(s.get("codec_type") == "audio" for s in streams)
+        gyro = gyro_sample_count(p) if telemetry else 0
+        return {"duration": duration, "telemetry": telemetry, "gyro": gyro,
+                "height": (video or {}).get("height", 0), "has_audio": has_audio,
+                "ok": video is not None}
 
 
 class CompressThread(QThread):
@@ -316,8 +331,9 @@ class CompressThread(QThread):
                 break
             try:
                 self._compress(job)
-            except Exception as e:
-                self.row_done.emit(job["row"], f"Failed: {e}", "", True)
+            except BaseException as e:
+                log_error(f"compress failed: {job['src']}")
+                self.row_done.emit(job["row"], f"Failed: {e or type(e).__name__}", "", True)
         self.done.emit()
 
     def _build_cmd(self, src: str, part: str, info: dict, gpu_decode: bool) -> list[str]:
@@ -411,6 +427,54 @@ class CompressThread(QThread):
             self.row_done.emit(row, "Done — gyro kept", out_size, False)
         else:
             self.row_done.emit(row, "Done — no gyro in source", out_size, True)
+
+
+LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "WHRRAH")
+LOG_PATH = os.path.join(LOG_DIR, "error.log")
+
+
+def log_error(context: str):
+    """Appends the exception being handled (or the given context) to the error log."""
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"--- {context}\n{traceback.format_exc()}\n")
+    except OSError:
+        pass
+
+
+class _ErrorReporter(QObject):
+    """Shows uncaught errors from any thread as a dialog on the GUI thread."""
+    report = pyqtSignal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.report.connect(self._show)
+
+    def _show(self, text: str):
+        QMessageBox.critical(None, "Unexpected Error",
+                             f"Something went wrong:\n\n{text}\n\nDetails were saved to:\n{LOG_PATH}")
+
+
+def install_error_handling() -> "_ErrorReporter":
+    """Without a custom excepthook, PyQt6 aborts the whole process (silently under pythonw) on
+    any exception escaping a slot or QThread.run; log it and show a dialog instead."""
+    os.makedirs(LOG_DIR, exist_ok=True)
+    faulthandler.enable(file=open(os.path.join(LOG_DIR, "crash.log"), "a", encoding="utf-8"))
+    reporter = _ErrorReporter()
+
+    def hook(exc_type, exc, tb):
+        text = "".join(traceback.format_exception(exc_type, exc, tb))
+        try:
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(f"--- uncaught ({threading.current_thread().name})\n{text}\n")
+        except OSError:
+            pass
+        reporter.report.emit(f"{exc_type.__name__}: {exc}")
+
+    sys.excepthook = hook
+    threading.excepthook = lambda a: hook(a.exc_type, a.exc_value, a.exc_traceback)
+    return reporter
 
 
 def _remove(path: str):
@@ -586,6 +650,13 @@ class CompressorWindow(QWidget):
     # --- scan ---
 
     def _start_scan(self):
+        if self._scan is not None:
+            # e.g. a new folder picked mid-scan: stop the old scan before replacing it.
+            old, self._scan = self._scan, None
+            old.row_scanned.disconnect()
+            old.done.disconnect()
+            old.cancel()
+            old.wait()
         src = self.txt_src.text().strip()
         if not os.path.isdir(src):
             QMessageBox.warning(self, "Folder Not Found", "Pick a folder of videos first.")
@@ -636,7 +707,10 @@ class CompressorWindow(QWidget):
     def _on_scanned(self, i: int, info: dict):
         self.infos[i] = info
         self._set(i, COL_DUR, _fmt_dur(info["duration"]))
-        if not info["ok"]:
+        if info.get("error"):
+            self._set(i, COL_GYRO, "—")
+            self._set(i, COL_STATUS, f"Scan failed: {info['error']}", BAD_BG)
+        elif not info["ok"]:
             self._set(i, COL_GYRO, "—")
             self._set(i, COL_STATUS, "Not a readable video", BAD_BG)
         elif info["gyro"]:
@@ -649,7 +723,12 @@ class CompressorWindow(QWidget):
         self.progress.setValue(int((i + 1) / len(self.paths) * 100))
 
     def _on_scan_done(self):
-        self._scan = None
+        # done is the thread's last signal but arrives before run() has returned; dropping the
+        # last reference to a still-running QThread makes Qt abort the whole process
+        # (0xc0000409 in Qt6Core), so wait for it to actually finish first.
+        t, self._scan = self._scan, None
+        if t is not None:
+            t.wait()
         self.btn_scan.setEnabled(True)
         self.btn_cancel.setEnabled(False)
         no_gyro = [i for i, inf in self.infos.items() if inf["ok"] and not inf["gyro"]]
@@ -782,7 +861,9 @@ class CompressorWindow(QWidget):
         self.progress.setValue(int(self._jobs_done / max(1, self._job_count) * 100))
 
     def _on_compress_done(self):
-        self._job = None
+        t, self._job = self._job, None
+        if t is not None:
+            t.wait()
         for i in range(self.table.rowCount()):
             if self.table.item(i, COL_STATUS).text() == "Queued":
                 self._set(i, COL_STATUS, "Ready")
@@ -839,6 +920,7 @@ class CompressorWindow(QWidget):
 def main():
     app = QApplication(sys.argv[:1])
     app.setStyle("Fusion")
+    reporter = install_error_handling()  # noqa: F841 — keep alive for the app's lifetime
     w = CompressorWindow(sys.argv[1] if len(sys.argv) > 1 else None)
     w.show()
     sys.exit(app.exec())
