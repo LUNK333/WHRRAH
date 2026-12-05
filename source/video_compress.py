@@ -477,6 +477,10 @@ class CompressorWindow(QWidget):
         self.chk_sub = QCheckBox("Include subfolders")
         self.chk_sub.setChecked(self.settings.value("sub", False, type=bool))
         opts.addWidget(self.chk_sub)
+        self.chk_mp4 = QCheckBox("Only .mp4")
+        self.chk_mp4.setToolTip("Skip .mov files (e.g. edited exports or earlier compressed outputs)")
+        self.chk_mp4.setChecked(self.settings.value("mp4_only", False, type=bool))
+        opts.addWidget(self.chk_mp4)
         opts.addSpacing(20)
         opts.addWidget(QLabel("Quality (lower = better/larger):"))
         self.spn_q = QSpinBox()
@@ -589,9 +593,10 @@ class CompressorWindow(QWidget):
         self._save_settings()
         out_dir = os.path.abspath(self._out_dir())
         pattern = "**/*" if self.chk_sub.isChecked() else "*"
+        exts = (".mp4",) if self.chk_mp4.isChecked() else VIDEO_EXTS
         self.paths = sorted(
             str(p) for p in Path(src).glob(pattern)
-            if p.is_file() and p.suffix.lower() in VIDEO_EXTS
+            if p.is_file() and p.suffix.lower() in exts
             and not os.path.abspath(str(p)).startswith(out_dir + os.sep)
             # Earlier runs' output folders, which a subfolder scan would otherwise recompress.
             and "compressed" not in (part.lower() for part in p.relative_to(src).parts[:-1])
@@ -616,7 +621,7 @@ class CompressorWindow(QWidget):
         self.table.blockSignals(False)
         self._sync_selection_ui()
         if not self.paths:
-            self.lbl_status.setText("No .mp4/.mov files found.")
+            self.lbl_status.setText(f"No {'/'.join(exts)} files found.")
             return
         self.btn_scan.setEnabled(False)
         self.btn_start.setEnabled(False)
@@ -812,6 +817,7 @@ class CompressorWindow(QWidget):
         self.settings.setValue("src", self.txt_src.text())
         self.settings.setValue("out", self.txt_out.text())
         self.settings.setValue("sub", self.chk_sub.isChecked())
+        self.settings.setValue("mp4_only", self.chk_mp4.isChecked())
         self.settings.setValue("q", self.spn_q.value())
         self.settings.setValue("res", self.cmb_res.currentText())
         self.settings.setValue("speed", self.cmb_speed.currentText())
